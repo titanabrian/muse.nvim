@@ -134,6 +134,10 @@ function M.run(args)
   -- Typewriter animation: reveal `text` progressively at `chars_per_sec`.
   -- Calls `on_complete()` once the full text has been written. Each tick reveals a
   -- chunk of chars proportional to cps so total time ≈ #text / cps seconds.
+  --
+  -- Undo note: every tick calls nvim_buf_set_lines which by default creates a
+  -- new undo entry. We use `undojoin` to merge each subsequent tick into the
+  -- previous one, so the whole animation is a single `u` step for the user.
   local function write_animated(text, chars_per_sec, on_complete)
     if chars_per_sec <= 0 or #text == 0 then
       write_to_buffer(text)
@@ -145,9 +149,19 @@ function M.run(args)
     local chars_per_tick = math.max(1, math.ceil(chars_per_sec * tick_ms / 1000))
     local pos = 0
     local total = #text
+    local first_tick = true
 
     local function tick()
       pos = math.min(total, pos + chars_per_tick)
+      if first_tick then
+        first_tick = false
+      else
+        -- Merge this edit into the previous tick's undo entry. `silent!` because
+        -- undojoin errors if the buffer was modified outside our loop (user edit
+        -- during animation); swallowing that just means the user gets one extra
+        -- undo step, not a broken state.
+        pcall(vim.cmd, "silent! undojoin")
+      end
       write_to_buffer(text:sub(1, pos))
       if pos < total then
         vim.defer_fn(tick, tick_ms)
