@@ -24,6 +24,41 @@ M.models = {
   { id = "haiku",  label = "Claude Haiku" },
 }
 
+-- System prompt that reshapes Claude Code from "agent investigating a codebase"
+-- into "pure code transformer that replies with raw code and nothing else".
+-- Without this, `claude -p` often volunteers things like
+-- "Let me check the current README first." before transforming.
+local SYSTEM_PROMPT = table.concat({
+  "You are a focused code transformer inside a text editor.",
+  "The user provides an INSTRUCTION and a CODE BLOCK.",
+  "Apply the instruction to the code block and output ONLY the resulting code.",
+  "",
+  "Hard rules:",
+  "- Output code only. No prose, no preamble, no postamble, no explanations.",
+  "- Do not wrap your output in markdown code fences.",
+  "- Do not ask clarifying questions; make the most reasonable assumption.",
+  "- Do not invoke any tools. Do not read, write, or browse any files.",
+  "- Preserve the original indentation style, language, and formatting conventions.",
+  "- If the instruction asks for new code (no existing block), output only that new code.",
+}, "\n")
+
+-- Wrap the user's prompt and selected code so the model sees a single, unambiguous request.
+local function build_prompt(user_prompt, context)
+  local has_context = context and context ~= ""
+  local parts = {
+    "INSTRUCTION:",
+    user_prompt,
+    "",
+  }
+  if has_context then
+    table.insert(parts, "CODE BLOCK:")
+    table.insert(parts, context)
+  else
+    table.insert(parts, "(No existing code — produce the requested code from scratch.)")
+  end
+  return table.concat(parts, "\n")
+end
+
 ---@class MuseStrategyOpts
 ---@field prompt string                    -- user prompt
 ---@field context string                   -- selected code, piped via stdin
@@ -57,7 +92,16 @@ function M.run(opts)
     return
   end
 
-  local args = { cmd, "-p", opts.prompt }
+  local wrapped_prompt = build_prompt(opts.prompt, opts.context)
+
+  local args = {
+    cmd,
+    "-p", wrapped_prompt,
+    -- Shape behavior: pure transformer, no tools, single turn.
+    "--append-system-prompt", SYSTEM_PROMPT,
+    "--disallowed-tools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch",
+    "--max-turns", "1",
+  }
   if opts.stream then
     -- stream-json requires --verbose to actually emit events (Claude Code quirk).
     table.insert(args, "--output-format")
@@ -118,8 +162,16 @@ function M.run(opts)
     end
   end
 
+  -- Context is embedded into `wrapped_prompt` (INSTRUCTION: / CODE BLOCK: sections),
+  -- so we don't send it again via stdin. Keeps the invocation single-shot and avoids
+  -- Claude confusing the two sources.
+  --
+  -- cwd: run outside the user's project so Claude Code doesn't load per-project
+  -- memory, skills, hooks, or session files. Those are meant for agentic sessions
+  -- and can add multiple seconds + 16k+ cached tokens to a transform that doesn't
+  -- need any of them. Override via config.cwd if you want project context back.
   vim.system(args, {
-    stdin = opts.context ~= "" and opts.context or nil,
+    cwd = cfg.cwd or "/tmp",
     text = true,
     stdout = stdout_handler,
   }, function(res)

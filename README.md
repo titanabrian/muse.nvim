@@ -66,13 +66,20 @@ require("muse").setup({
   -- Model id passed to the strategy (pre-selected in the prompt; cycle with <C-l>)
   default_model = "sonnet",
 
-  -- Stream output into the buffer as it arrives. Set false for a single replace at the end.
+  -- Request streaming from the strategy. (Note: `claude -p` emits one complete
+  -- snapshot rather than token deltas, so the visible "typing" effect is produced
+  -- by animate_cps below, not by actual token streaming.)
   stream = true,
+
+  -- Typewriter animation speed for the final result (chars/sec). 0 = instant replace.
+  animate_cps = 800,
 
   -- Strategy-specific config (nested under the strategy name).
   claude = {
     cmd = "claude",
-    extra_args = {},  -- e.g. { "--allowedTools", "Read,Bash" }
+    extra_args = {},  -- passed through to `claude` verbatim
+    -- cwd = nil,     -- defaults to "/tmp" to skip per-project memory/skills/hooks.
+                      -- Set to vim.fn.getcwd() if you want project context instead.
   },
 })
 ```
@@ -88,6 +95,21 @@ require("muse").setup({
                └──>  lua/muse/strategies/*.lua -- backend implementations; must export
                                                  `run(opts)` and `models = { { id, label } }`
 ```
+
+### How the Claude strategy talks to `claude`
+
+`claude -p` is a general agent with tools (Read, Bash, etc.) and an agentic system prompt that can produce chatter like *"Let me check the current README first."* before it transforms code. The strategy reshapes it into a pure transformer by:
+
+- Appending a strict system prompt (`--append-system-prompt`) that says: output raw code only, no prose, no fences, no tool use, no clarifying questions.
+- Disabling tools (`--disallowed-tools Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch`).
+- Capping to a single turn (`--max-turns 1`).
+- Running from `/tmp` (not your project cwd) so Claude Code doesn't load project memory, skills, hooks, or the ~16k tokens of session context that come with those — which are useless for code transforms and cost multiple seconds of startup.
+- Wrapping the user's prompt in `INSTRUCTION:` / `CODE BLOCK:` sections so the model sees the intent and the code as distinct inputs.
+- Parsing `--output-format stream-json --verbose` events for progress indicators and the final `result` text.
+
+### About "streaming"
+
+`claude -p` does not emit token-by-token deltas — it emits one `assistant` event with the full completed response. So true streaming isn't available in non-interactive mode. To give you the *visual* of a live typewriter, muse reveals the final response progressively at `animate_cps` chars/sec. It's cosmetic; the underlying Claude call is single-shot.
 
 ### Writing a custom strategy
 
@@ -122,7 +144,9 @@ require("muse").setup({ strategy = "<name>" })
 - [x] In-prompt model selector (`<C-l>` to cycle)
 - [x] Streaming output (live buffer updates)
 - [x] Progress indicator (chars received)
+- [x] System-prompt hardening (no chatter, no tools)
 - [ ] Diff preview before accepting
+- [ ] Cancel mid-stream
 - [ ] Multi-buffer context (send open buffers alongside the selection)
 
 ## License

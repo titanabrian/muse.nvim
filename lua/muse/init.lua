@@ -13,13 +13,19 @@ local M = {}
 ---@field strategy string              Strategy module name under `muse.strategies.*` (default: "claude")
 ---@field default_model string|nil     Default model id to preselect in the prompt
 ---@field stream boolean               Stream output into the buffer as it arrives (default: true)
----@field claude table                 Claude strategy config (cmd, extra_args, …)
+---@field animate_cps integer          Typewriter animation speed (chars/sec). 0 = instant.
+---@field claude table                 Claude strategy config (cmd, extra_args, cwd)
 M.opts = {
   strategy = "claude",
   default_model = "sonnet",
   stream = true,
+  -- `claude -p` returns the complete response in a single event, so real token
+  -- streaming isn't possible. This fakes the typewriter feel by revealing the
+  -- response progressively. Set to 0 to disable and replace in one shot.
+  animate_cps = 800,
   claude = {
     cmd = "claude",
+    cwd = nil,         -- default in strategy: /tmp (avoids project memory overhead)
     extra_args = {},
   },
 }
@@ -108,7 +114,7 @@ function M.run(args)
     })
   end
 
-  -- As streaming chunks arrive we replace the original range with the accumulated text.
+  -- As output arrives we replace the original range with the accumulated text.
   -- After the first replace, `current_end_row` tracks how far the new content extends
   -- so the next replace overwrites the full block (not the original selection).
   local current_end_row = end_row
@@ -125,6 +131,33 @@ function M.run(args)
     current_end_row = start_row + #lines
   end
 
+  -- Typewriter animation: reveal `text` progressively at `chars_per_sec`.
+  -- Calls `on_complete()` once the full text has been written. Each tick reveals a
+  -- chunk of chars proportional to cps so total time ≈ #text / cps seconds.
+  local function write_animated(text, chars_per_sec, on_complete)
+    if chars_per_sec <= 0 or #text == 0 then
+      write_to_buffer(text)
+      if on_complete then on_complete() end
+      return
+    end
+
+    local tick_ms = 20 -- 50 updates/sec upper bound
+    local chars_per_tick = math.max(1, math.ceil(chars_per_sec * tick_ms / 1000))
+    local pos = 0
+    local total = #text
+
+    local function tick()
+      pos = math.min(total, pos + chars_per_tick)
+      write_to_buffer(text:sub(1, pos))
+      if pos < total then
+        vim.defer_fn(tick, tick_ms)
+      elseif on_complete then
+        on_complete()
+      end
+    end
+    tick()
+  end
+
   require("muse.prompt").open({
     models = strategy.models,
     initial_model = M.opts.default_model,
@@ -138,14 +171,16 @@ function M.run(args)
         stream = M.opts.stream,
         config = strategy_config,
         on_chunk = function(text)
-          show_indicator(("muse: streaming %s · %d chars"):format(model_id, #text))
-          if M.opts.stream then
-            write_to_buffer(text)
-          end
+          -- In practice `claude -p` fires on_chunk once with the full response
+          -- rather than true token-by-token deltas, so we don't write mid-stream
+          -- here — write_animated() handles the visible effect in on_done.
+          show_indicator(("muse: receiving %s · %d chars"):format(model_id, #text))
         end,
         on_done = function(text)
-          clear_indicator()
-          write_to_buffer(text)
+          show_indicator(("muse: writing %s · %d chars"):format(model_id, #text))
+          write_animated(text, M.opts.animate_cps, function()
+            clear_indicator()
+          end)
         end,
         on_error = function(err)
           clear_indicator()
