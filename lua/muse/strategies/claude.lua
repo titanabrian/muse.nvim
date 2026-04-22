@@ -30,23 +30,58 @@ M.models = {
 -- "Let me check the current README first." before transforming.
 local SYSTEM_PROMPT = table.concat({
   "You are a focused code transformer inside a text editor.",
-  "The user provides FILE metadata, an INSTRUCTION, and a CODE BLOCK.",
-  "Apply the instruction to the code block and output ONLY the resulting code.",
+  "The user provides FILE metadata, an INSTRUCTION, and either:",
+  "  (a) FILE CONTENTS with <<<SELECTION_START>>> / <<<SELECTION_END>>> markers",
+  "      around the region to edit, OR",
+  "  (b) a standalone CODE BLOCK (legacy / when no file context is available).",
+  "",
+  "Your output REPLACES the marked region. Do not include the markers.",
+  "Use the rest of the file content as reference for imports, helpers, naming",
+  "conventions, and style — but do not modify anything outside the markers.",
   "",
   "Hard rules:",
   "- Output code only. No prose, no preamble, no postamble, no explanations.",
   "- Do not wrap your output in markdown code fences.",
+  "- Do not emit the <<<SELECTION_START>>> or <<<SELECTION_END>>> markers.",
   "- Do not ask clarifying questions; make the most reasonable assumption.",
   "- Do not invoke any tools. Do not read, write, or browse any files.",
   "- Preserve the original indentation style, language, and formatting conventions.",
   "- When FILE metadata is provided, emit code in the language implied by the",
   "  filename extension / filetype (e.g. .ts → TypeScript, .py → Python, .rs → Rust).",
   "  If there is no existing code to infer from, the filetype is authoritative.",
-  "- If the instruction asks for new code (no existing block), output only that new code.",
+  "- Match existing patterns in the file: use the same import style, the same",
+  "  helpers (don't duplicate what already exists), and the same formatting.",
+  "- If the instruction asks for new code and the selection is empty, output only",
+  "  that new code (it will be inserted at the marker location).",
 }, "\n")
 
--- Wrap the user's prompt, file metadata, and selected code into an unambiguous request.
-local function build_prompt(user_prompt, context, file_meta)
+-- Render the buffer's content with <<<SELECTION_START>>> and <<<SELECTION_END>>>
+-- markers wrapping the region the model should replace.
+local function render_file_with_markers(buffer_context)
+  local out = {}
+  local sel_start = buffer_context.selection_start
+  local sel_end = buffer_context.selection_end
+  local lines = buffer_context.lines
+
+  for i, line in ipairs(lines) do
+    if i == sel_start then
+      table.insert(out, "<<<SELECTION_START>>>")
+    end
+    table.insert(out, line)
+    if i == sel_end then
+      table.insert(out, "<<<SELECTION_END>>>")
+    end
+  end
+  -- Handle edge cases where the selection goes past the last line (empty file etc.).
+  if sel_start > #lines then
+    table.insert(out, "<<<SELECTION_START>>>")
+    table.insert(out, "<<<SELECTION_END>>>")
+  end
+  return table.concat(out, "\n")
+end
+
+-- Wrap the user's prompt, file metadata, and buffer/selection context into an unambiguous request.
+local function build_prompt(user_prompt, context, file_meta, buffer_context)
   local parts = {}
 
   if file_meta and (file_meta.filename or file_meta.filetype) then
@@ -58,6 +93,16 @@ local function build_prompt(user_prompt, context, file_meta)
       table.insert(bits, "filetype=" .. file_meta.filetype)
     end
     table.insert(parts, "FILE: " .. table.concat(bits, " · "))
+    if buffer_context and buffer_context.truncated then
+      -- Tell the model what it's looking at so it doesn't assume the window is the whole file.
+      table.insert(
+        parts,
+        string.format(
+          "NOTE: File has %d lines; showing a window around the selection only.",
+          buffer_context.total_lines
+        )
+      )
+    end
     table.insert(parts, "")
   end
 
@@ -65,7 +110,11 @@ local function build_prompt(user_prompt, context, file_meta)
   table.insert(parts, user_prompt)
   table.insert(parts, "")
 
-  if context and context ~= "" then
+  if buffer_context and buffer_context.lines and #buffer_context.lines > 0 then
+    table.insert(parts, "FILE CONTENTS (replace only what is between the markers):")
+    table.insert(parts, render_file_with_markers(buffer_context))
+  elseif context and context ~= "" then
+    -- Fallback path if buffer_context isn't provided (e.g. custom caller).
     table.insert(parts, "CODE BLOCK:")
     table.insert(parts, context)
   else
@@ -80,10 +129,19 @@ end
 ---@field filename string|nil              -- basename of the current buffer's file, if any
 ---@field filetype string|nil              -- nvim `filetype` (e.g. "typescript", "python")
 
+---@class MuseBufferContext
+---@field lines string[]                   -- buffer lines (whole file or a window)
+---@field selection_start integer          -- 1-indexed line within `lines` where selection begins
+---@field selection_end integer            -- 1-indexed line within `lines` where selection ends
+---@field window_start integer             -- line number in the original buffer where `lines[1]` came from
+---@field total_lines integer              -- total lines in the original buffer
+---@field truncated boolean                -- true if `lines` is a window, not the whole file
+
 ---@class MuseStrategyOpts
 ---@field prompt string                    -- user prompt
 ---@field context string                   -- selected code (empty string if none)
 ---@field file_meta MuseFileMeta|nil       -- current buffer's filename/filetype for language hints
+---@field buffer_context MuseBufferContext|nil -- whole-file (or windowed) context with the selection lines flagged
 ---@field model string|nil                 -- model id (from M.models); nil uses Claude default
 ---@field stream boolean                   -- request streaming output
 ---@field config table                     -- strategy-specific config (cmd, extra_args, …)
@@ -114,7 +172,7 @@ function M.run(opts)
     return
   end
 
-  local wrapped_prompt = build_prompt(opts.prompt, opts.context, opts.file_meta)
+  local wrapped_prompt = build_prompt(opts.prompt, opts.context, opts.file_meta, opts.buffer_context)
 
   local args = {
     cmd,

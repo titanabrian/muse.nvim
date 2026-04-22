@@ -14,6 +14,9 @@ local M = {}
 ---@field default_model string|nil     Default model id to preselect in the prompt
 ---@field stream boolean               Stream output into the buffer as it arrives (default: true)
 ---@field animate_cps integer          Typewriter animation speed (chars/sec). 0 = instant.
+---@field include_file_context boolean Send the whole file as context with the selection marked (default: true)
+---@field max_file_lines integer       Cap for include_file_context; over this, only a window around the selection is sent
+---@field context_window_lines integer Lines of context before/after the selection when the file is too big
 ---@field claude table                 Claude strategy config (cmd, extra_args, cwd)
 M.opts = {
   strategy = "claude",
@@ -23,6 +26,12 @@ M.opts = {
   -- streaming isn't possible. This fakes the typewriter feel by revealing the
   -- response progressively. Set to 0 to disable and replace in one shot.
   animate_cps = 800,
+  -- Include the full buffer around the selection so the model can see imports,
+  -- existing helpers, and codebase style. Falls back to a window when the file
+  -- is too big to avoid blowing the context window / cost.
+  include_file_context = true,
+  max_file_lines = 2000,
+  context_window_lines = 200,
   claude = {
     cmd = "claude",
     cwd = nil,         -- default in strategy: /tmp (avoids project memory overhead)
@@ -39,11 +48,22 @@ end
 -- Helpers
 -- ─────────────────────────────────────────────────────────────
 
--- Strip leading/trailing markdown code fences from model output.
--- Written to be streaming-friendly: strips opening fence even when closing hasn't arrived yet.
+-- Strip leading/trailing markdown code fences and any stray <<<SELECTION_*>>>
+-- markers from model output. The model is told not to emit those markers, but
+-- we defend against slip-ups.
 local function strip_code_fences(text)
   text = (text or ""):gsub("\r\n", "\n")
   local lines = vim.split(text, "\n", { plain = true })
+
+  -- Drop any line that is just a selection marker, anywhere in the output.
+  local cleaned = {}
+  for _, line in ipairs(lines) do
+    if not line:match("^%s*<<<SELECTION_START>>>%s*$")
+      and not line:match("^%s*<<<SELECTION_END>>>%s*$") then
+      table.insert(cleaned, line)
+    end
+  end
+  lines = cleaned
 
   while #lines > 0 and lines[1]:match("^%s*$") do
     table.remove(lines, 1)
@@ -86,6 +106,40 @@ function M.run(args)
     filename = filepath ~= "" and vim.fn.fnamemodify(filepath, ":t") or nil,
     filetype = vim.bo[bufnr].filetype ~= "" and vim.bo[bufnr].filetype or nil,
   }
+
+  -- Whole-file context: send the buffer around the selection so the model sees
+  -- imports, nearby helpers, and codebase style. The `selection_start`/
+  -- `selection_end` indices point at the range to edit *within the returned
+  -- lines slice* (1-indexed), so the strategy can wrap it in markers.
+  local buffer_context = nil
+  if M.opts.include_file_context then
+    local total_lines = vim.api.nvim_buf_line_count(bufnr)
+    if total_lines <= M.opts.max_file_lines then
+      -- File fits under the cap: send the whole thing.
+      buffer_context = {
+        lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
+        selection_start = args.line1,
+        selection_end = args.line2,
+        window_start = 1,
+        total_lines = total_lines,
+        truncated = false,
+      }
+    else
+      -- Too big: send N lines of context before/after the selection only.
+      local window = M.opts.context_window_lines
+      local win_start = math.max(1, args.line1 - window)
+      local win_end = math.min(total_lines, args.line2 + window)
+      buffer_context = {
+        lines = vim.api.nvim_buf_get_lines(bufnr, win_start - 1, win_end, false),
+        -- Translate selection lines into indices within the window slice.
+        selection_start = args.line1 - win_start + 1,
+        selection_end = args.line2 - win_start + 1,
+        window_start = win_start,
+        total_lines = total_lines,
+        truncated = true,
+      }
+    end
+  end
 
   -- Load strategy dynamically so users can add their own without patching muse.
   local ok, strategy = pcall(require, "muse.strategies." .. M.opts.strategy)
@@ -190,6 +244,7 @@ function M.run(args)
         prompt = prompt,
         context = context,
         file_meta = file_meta,
+        buffer_context = buffer_context,
         model = model_id,
         stream = M.opts.stream,
         config = strategy_config,

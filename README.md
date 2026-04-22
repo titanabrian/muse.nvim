@@ -74,6 +74,13 @@ require("muse").setup({
   -- Typewriter animation speed for the final result (chars/sec). 0 = instant replace.
   animate_cps = 800,
 
+  -- Send the whole buffer (with the selection marked) so the model sees imports,
+  -- existing helpers, and codebase style. Falls back to a window when the file
+  -- exceeds `max_file_lines` to protect against blowing the context window.
+  include_file_context = true,
+  max_file_lines = 2000,
+  context_window_lines = 200,
+
   -- Strategy-specific config (nested under the strategy name).
   claude = {
     cmd = "claude",
@@ -110,6 +117,19 @@ require("muse").setup({
 ### About "streaming"
 
 `claude -p` does not emit token-by-token deltas — it emits one `assistant` event with the full completed response. So true streaming isn't available in non-interactive mode. To give you the *visual* of a live typewriter, muse reveals the final response progressively at `animate_cps` chars/sec. It's cosmetic; the underlying Claude call is single-shot.
+
+### File context
+
+By default the strategy sends the whole buffer to the model with `<<<SELECTION_START>>>` and `<<<SELECTION_END>>>` markers bracketing the region to edit. The system prompt tells Claude:
+
+- Your output replaces *only* what's between the markers.
+- Use the rest of the file as reference — imports, existing helpers, naming conventions, formatting style.
+
+So a prompt like "create isPrime function" in an empty line of a TypeScript file will now produce TypeScript that matches the file's existing import style and conventions.
+
+For files larger than `max_file_lines` (default 2000), muse falls back to sending only a window of `context_window_lines` (default 200) lines before and after the selection, so a 50k-line file doesn't blow the context window.
+
+Set `include_file_context = false` to revert to selection-only prompts.
 
 ### Writing a custom strategy
 
