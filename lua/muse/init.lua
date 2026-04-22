@@ -79,6 +79,14 @@ function M.run(args)
   local context_lines = vim.api.nvim_buf_get_lines(bufnr, start_row, end_row, false)
   local context = table.concat(context_lines, "\n")
 
+  -- Buffer metadata so the strategy can tell the model "this is a .ts file,
+  -- generate TypeScript" without relying on syntax cues alone.
+  local filepath = vim.api.nvim_buf_get_name(bufnr)
+  local file_meta = {
+    filename = filepath ~= "" and vim.fn.fnamemodify(filepath, ":t") or nil,
+    filetype = vim.bo[bufnr].filetype ~= "" and vim.bo[bufnr].filetype or nil,
+  }
+
   -- Load strategy dynamically so users can add their own without patching muse.
   local ok, strategy = pcall(require, "muse.strategies." .. M.opts.strategy)
   if not ok then
@@ -181,6 +189,7 @@ function M.run(args)
       strategy.run({
         prompt = prompt,
         context = context,
+        file_meta = file_meta,
         model = model_id,
         stream = M.opts.stream,
         config = strategy_config,

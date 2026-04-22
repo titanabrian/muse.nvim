@@ -30,7 +30,7 @@ M.models = {
 -- "Let me check the current README first." before transforming.
 local SYSTEM_PROMPT = table.concat({
   "You are a focused code transformer inside a text editor.",
-  "The user provides an INSTRUCTION and a CODE BLOCK.",
+  "The user provides FILE metadata, an INSTRUCTION, and a CODE BLOCK.",
   "Apply the instruction to the code block and output ONLY the resulting code.",
   "",
   "Hard rules:",
@@ -39,29 +39,51 @@ local SYSTEM_PROMPT = table.concat({
   "- Do not ask clarifying questions; make the most reasonable assumption.",
   "- Do not invoke any tools. Do not read, write, or browse any files.",
   "- Preserve the original indentation style, language, and formatting conventions.",
+  "- When FILE metadata is provided, emit code in the language implied by the",
+  "  filename extension / filetype (e.g. .ts → TypeScript, .py → Python, .rs → Rust).",
+  "  If there is no existing code to infer from, the filetype is authoritative.",
   "- If the instruction asks for new code (no existing block), output only that new code.",
 }, "\n")
 
--- Wrap the user's prompt and selected code so the model sees a single, unambiguous request.
-local function build_prompt(user_prompt, context)
-  local has_context = context and context ~= ""
-  local parts = {
-    "INSTRUCTION:",
-    user_prompt,
-    "",
-  }
-  if has_context then
+-- Wrap the user's prompt, file metadata, and selected code into an unambiguous request.
+local function build_prompt(user_prompt, context, file_meta)
+  local parts = {}
+
+  if file_meta and (file_meta.filename or file_meta.filetype) then
+    local bits = {}
+    if file_meta.filename then
+      table.insert(bits, file_meta.filename)
+    end
+    if file_meta.filetype then
+      table.insert(bits, "filetype=" .. file_meta.filetype)
+    end
+    table.insert(parts, "FILE: " .. table.concat(bits, " · "))
+    table.insert(parts, "")
+  end
+
+  table.insert(parts, "INSTRUCTION:")
+  table.insert(parts, user_prompt)
+  table.insert(parts, "")
+
+  if context and context ~= "" then
     table.insert(parts, "CODE BLOCK:")
     table.insert(parts, context)
   else
-    table.insert(parts, "(No existing code — produce the requested code from scratch.)")
+    table.insert(parts, "(No existing code — produce the requested code from scratch,")
+    table.insert(parts, " using the language indicated by the FILE metadata above.)")
   end
+
   return table.concat(parts, "\n")
 end
 
+---@class MuseFileMeta
+---@field filename string|nil              -- basename of the current buffer's file, if any
+---@field filetype string|nil              -- nvim `filetype` (e.g. "typescript", "python")
+
 ---@class MuseStrategyOpts
 ---@field prompt string                    -- user prompt
----@field context string                   -- selected code, piped via stdin
+---@field context string                   -- selected code (empty string if none)
+---@field file_meta MuseFileMeta|nil       -- current buffer's filename/filetype for language hints
 ---@field model string|nil                 -- model id (from M.models); nil uses Claude default
 ---@field stream boolean                   -- request streaming output
 ---@field config table                     -- strategy-specific config (cmd, extra_args, …)
@@ -92,7 +114,7 @@ function M.run(opts)
     return
   end
 
-  local wrapped_prompt = build_prompt(opts.prompt, opts.context)
+  local wrapped_prompt = build_prompt(opts.prompt, opts.context, opts.file_meta)
 
   local args = {
     cmd,

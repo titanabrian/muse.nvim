@@ -123,7 +123,16 @@ M.models = {
 }
 
 function M.run(opts)
-  -- opts = { prompt, context, model, stream, config, on_chunk, on_done, on_error }
+  -- opts = {
+  --   prompt, context, file_meta,    -- user prompt, selected code, buffer metadata
+  --   model, stream, config,         -- model id, stream request, strategy config
+  --   on_chunk, on_done, on_error,   -- callbacks
+  -- }
+  --
+  -- file_meta = { filename: string|nil, filetype: string|nil }
+  -- Use it to tell the backend which language to target when the selection is
+  -- empty or ambiguous (e.g. a .ts file means "emit TypeScript").
+  --
   -- Call opts.on_chunk(text) with cumulative snapshots as they arrive (optional).
   -- Call opts.on_done(text) exactly once with the final text.
   -- Call opts.on_error(msg) on failure (mutually exclusive with on_done).
